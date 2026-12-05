@@ -25,6 +25,30 @@ committed -- `scripts/setup.sh` writes it with `chmod 600`.
 | `STANDARD_MAX_MB` | `49.5` | Max file size (MB) for everyone. Telegram's cloud Bot API hard-caps uploads/downloads at 50 MB no matter what the bot sends, so this should normally stay under that. |
 | `PREMIUM_MAX_MB` | `1900` | Max file size for premium/admin/subscribed users. Only takes effect once `BOT_API_BASE_URL` points at a self-hosted local Bot API server -- otherwise premium users are silently capped at `STANDARD_MAX_MB` too (see `src/config.py: Config.effective_premium_max_mb()`). |
 
+### Audio quality
+
+Each subscription tier gets one quality level. Whatever the level, the bot drops to a
+lower MP3 bitrate (as low as 64 kbps) when the file would not fit under that user's
+size cap, and only fails if even that cannot fit.
+
+| Variable | Default | Description |
+|---|---|---|
+| `FREE_QUALITY` | `medium` | Quality for free users: `high` (FLAC), `medium` (MP3 up to 192 kbps) or `low` (lighter MP3 up to 128 kbps that still sounds good). |
+| `PREMIUM_QUALITY` | `high` | Same choices, for premium/admin/subscribed users. |
+
+Each level is cached separately (`<video_id>.flac`, `<video_id>.mp3`, `<video_id>.low.mp3`)
+so one tier is never served another tier's file.
+
+### Downloader (yt-dlp)
+
+Audio is downloaded with `yt-dlp`, using Node.js to solve YouTube's player challenges
+(the `nodejs-wheel-binaries` package from `requirements.txt`, or a `node` on `PATH`).
+`pytubefix` stays installed as a last-resort fallback.
+
+| Variable | Default | Description |
+|---|---|---|
+| `YTDLP_COOKIES_FILE` | empty | Path to a Netscape-format `cookies.txt` from a browser signed in to YouTube. Only needed if YouTube asks to "confirm you're not a bot" or for age-restricted videos. The bot refuses to start if the path does not exist. |
+
 ### Download queue
 
 Bounded and persistent: it survives a restart/crash without losing track of what

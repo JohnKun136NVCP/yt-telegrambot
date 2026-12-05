@@ -23,8 +23,9 @@ python-dotenv==1.1.1
 # runtime (AttributeError on startup) unless APScheduler is installed
 # alongside python-telegram-bot.
 python-telegram-bot[job-queue]==22.0
-# YouTube changes often: when downloads start failing with 403, update this
-# first (pip install -U pytubefix) and pin the version that works.
+# Last-resort download backend (yt-dlp, below, is the primary one). Kept
+# because it is an independent implementation that sometimes keeps working
+# while the other one is being fixed after a YouTube change.
 pytubefix==11.2.1
 requests==2.32.3
 sniffio==1.3.1
@@ -32,3 +33,11 @@ typing_extensions==4.12.2
 tzlocal==5.3.1
 urllib3==2.7.0
 yarl==1.22.0
+# Primary download backend. YouTube changes often: when downloads start
+# failing, update yt-dlp FIRST (pip install -U yt-dlp yt-dlp-ejs) and pin the
+# versions that work. yt-dlp-ejs holds the JavaScript that solves YouTube's
+# player challenges; it must match what the pinned yt-dlp expects (yt-dlp
+# 2026.11.23 requires exactly 0.8.0) and runs on Node.js (>= 22), which comes
+# from nodejs-wheel-binaries above.
+yt-dlp==2026.11.23
+yt-dlp-ejs==0.8.0

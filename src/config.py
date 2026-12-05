@@ -18,6 +18,12 @@ class ConfigError(RuntimeError):
     """Raised when required configuration is missing or invalid."""
 
 
+# Audio quality levels (see src/yb/songs.py): high = FLAC, medium = regular
+# MP3 (up to 192 kbps), low = lighter MP3 (up to 128 kbps) that still sounds
+# good. Kept here as plain strings so this module stays free of heavy imports.
+QUALITY_LEVELS = ("high", "medium", "low")
+
+
 # =============================================================================
 # Env parsing helpers
 # =============================================================================
@@ -64,6 +70,22 @@ def _env_float(name: str, default: float) -> float:
         return float(raw)
     except ValueError:
         raise ConfigError(f"{name} must be a number, got {raw!r}") from None
+
+
+def _env_quality(name: str, default: str) -> str:
+    raw = os.getenv(name)
+
+    if raw is None or not raw.strip():
+        return default
+
+    value = raw.strip().lower()
+
+    if value not in QUALITY_LEVELS:
+        raise ConfigError(
+            f"{name} must be one of {', '.join(QUALITY_LEVELS)}, got {raw!r}"
+        )
+
+    return value
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -157,6 +179,13 @@ class Config:
     standard_max_mb: float
     premium_max_mb: float
 
+    # Audio quality per subscription tier (one of QUALITY_LEVELS).
+    free_quality: str
+    premium_quality: str
+
+    # Optional Netscape-format cookies file handed to yt-dlp (None = no cookies).
+    ytdlp_cookies_file: str | None
+
     queue_max_size: int
     queue_workers: int
     job_timeout_seconds: float
@@ -183,6 +212,10 @@ class Config:
             return self.standard_max_mb
 
         return self.premium_max_mb
+
+    def quality_for(self, unlimited: bool) -> str:
+        """Audio quality level for a user of the given subscription tier."""
+        return self.premium_quality if unlimited else self.free_quality
 
     def plan(self, code: str) -> StarPlan | None:
         return next((plan for plan in self.plans if plan.code == code), None)
@@ -212,6 +245,9 @@ def load_config() -> Config:
         bot_api_local_mode=_env_bool("BOT_API_LOCAL_MODE", default=bool(base_host)),
         standard_max_mb=_env_float("STANDARD_MAX_MB", 49.5),
         premium_max_mb=_env_float("PREMIUM_MAX_MB", 1900.0),
+        free_quality=_env_quality("FREE_QUALITY", "medium"),
+        premium_quality=_env_quality("PREMIUM_QUALITY", "high"),
+        ytdlp_cookies_file=(os.getenv("YTDLP_COOKIES_FILE") or "").strip() or None,
         queue_max_size=_env_int("QUEUE_MAX_SIZE", 50),
         queue_workers=_env_int("QUEUE_WORKERS", 2),
         job_timeout_seconds=_env_float("JOB_TIMEOUT_SECONDS", 1800.0),
@@ -224,6 +260,12 @@ def load_config() -> Config:
 
     if config.premium_max_mb < config.standard_max_mb:
         raise ConfigError("PREMIUM_MAX_MB cannot be smaller than STANDARD_MAX_MB.")
+
+    if config.ytdlp_cookies_file and not os.path.isfile(config.ytdlp_cookies_file):
+        raise ConfigError(
+            f"YTDLP_COOKIES_FILE points to a file that does not exist: "
+            f"{config.ytdlp_cookies_file!r}"
+        )
 
     if config.queue_max_size < 1 or config.queue_workers < 1:
         raise ConfigError("QUEUE_MAX_SIZE and QUEUE_WORKERS must be at least 1.")
