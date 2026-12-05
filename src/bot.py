@@ -12,12 +12,14 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import os
 import sqlite3
 import time
 import warnings
 from collections import defaultdict
 from contextlib import closing, suppress
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from datetime import time as dtime
 from functools import wraps
 from pathlib import Path
@@ -51,7 +53,7 @@ from src.logging_utils import get_file_logger
 from src.messages import Quotes
 from src.security import FloodControl, is_youtube_url
 from src.uploader import UploadError, close_client, send_audio_with_progress
-from src.yb.songs import AudioTooLargeError, DownloadYB
+from src.yb.songs import AudioTooLargeError, DownloadYB, VideoUnavailableError
 
 # =============================================================================
 # Logging
@@ -84,10 +86,16 @@ queue_logger = get_file_logger("src.job_queue", "queue.log")
 SONGS_DIR = Path("Songs")
 QUEUE_DB_PATH = "database/queue.db"
 
-# Checked in this order: best quality first, so a premium-quality cache hit
-# (.flac/.m4a) is always preferred over a leftover quality-reduced .mp3 from
-# an earlier free-tier download of the same video.
+# Every file the bot may have stored for a video. Which of them a request may
+# reuse depends on its quality level: see DownloadYB.cache_suffixes().
 SUPPORTED_FORMATS = (".flac", ".m4a", ".mp3")
+
+# What /status tells the user about their audio quality level.
+_QUALITY_LABELS = {
+    "high": "high (FLAC)",
+    "medium": "standard (MP3)",
+    "low": "light (MP3)",
+}
 
 SUBSCRIBE_IMAGE = Path("img/photo_2.png")
 USERS_DB_PATH = "database/users.db"
@@ -183,13 +191,17 @@ def _tier_sync(user_id: int) -> tuple[bool, float]:
     return unlimited, max_size_mb
 
 
-def find_audio_file(video_id: str, legacy_title: str | None = None) -> Path | None:
-    """Locate the stored audio of ``video_id``.
+def find_audio_file(
+    video_id: str, quality: str, legacy_title: str | None = None
+) -> Path | None:
+    """Locate the stored audio of ``video_id`` for a quality level.
 
     New files are named ``<video_id>.<ext>``. ``legacy_title`` enables a slower
     search for files stored by older versions (named after the song title).
+    Each quality level only ever finds its own files, so a request is never
+    served a file that belongs to a different subscription tier.
     """
-    for suffix in SUPPORTED_FORMATS:
+    for suffix in DownloadYB.cache_suffixes(quality):
         candidate = SONGS_DIR / f"{video_id}{suffix}"
 
         if candidate.is_file():
@@ -204,43 +216,57 @@ def find_audio_file(video_id: str, legacy_title: str | None = None) -> Path | No
         if not path.is_file() or path.suffix.lower() not in SUPPORTED_FORMATS:
             continue
 
+        if DownloadYB.quality_of_file(path) != quality:
+            continue
+
         if video_id in path.name or path.stem.strip().lower() == wanted:
             return path
 
     return None
 
 
-def _cached_file_is_reusable(audio_path: Path, max_size_mb: float, unlimited: bool) -> bool:
+def _cached_file_is_reusable(
+    audio_path: Path, max_size_mb: float, quality: str
+) -> bool:
     """Whether a previously-downloaded file is good enough for THIS request.
 
     Two ways a cache hit is rejected (the file is kept on disk either way --
     only a fresh file is produced alongside it):
       - It is bigger than this requester's cap (a premium user's FLAC/M4A
         would fail to upload for a standard-tier requester).
-      - The requester is unlimited-tier but the cached file is an ``.mp3``
-        (meaning some earlier, size-constrained request had to shrink it) --
-        such a requester is entitled to the original, un-reduced quality.
+      - It is an MP3 that an earlier, size-constrained request squeezed to a
+        lower bitrate than this requester's cap would allow -- they are
+        entitled to the better version.
     """
     size_mb = DownloadYB.size_mb(audio_path)
 
     if size_mb > max_size_mb:
         return False
 
-    if unlimited and max_size_mb > DownloadYB.MAX_SIZE_MB and audio_path.suffix.lower() == ".mp3":
-        return False
+    if audio_path.suffix.lower() == ".mp3":
+        return DownloadYB.cached_mp3_is_good_enough(audio_path, quality, max_size_mb)
 
     return True
 
 
-def _cleanup_other_versions(video_id: str, keep: Path) -> None:
-    """Remove other cached files for ``video_id`` once a new one replaces them."""
-    for suffix in SUPPORTED_FORMATS:
-        if suffix == keep.suffix.lower():
-            continue
+def _cleanup_other_versions(video_id: str, keep: Path, quality: str) -> None:
+    """Remove other cached files of the SAME quality level once a new one replaces them.
 
+    Files of the other quality levels are left alone: they belong to other
+    subscription tiers and are still valid for them. Nothing is removed when
+    ``keep`` is not one of this level's own files (a FLAC that was too big
+    for this cap and became an MP3 instead): an older, larger file may still
+    be valid for requesters with a bigger cap.
+    """
+    suffixes = DownloadYB.cache_suffixes(quality)
+
+    if not keep.name.lower().endswith(suffixes):
+        return
+
+    for suffix in suffixes:
         stale = SONGS_DIR / f"{video_id}{suffix}"
 
-        if stale.exists() and stale != keep:
+        if stale != keep and stale.exists():
             stale.unlink(missing_ok=True)
             logger.info("Removed superseded cache file: %s", stale)
 
@@ -499,6 +525,39 @@ def _fetch_free_user_ids() -> list[int]:
     return [row[0] for row in rows]
 
 
+def _claim_daily_quote(day: str) -> bool:
+    """Atomically reserve today's broadcast; ``False`` if it was already taken.
+
+    The claim lives in the same SQLite file as the users, so it also stops a
+    SECOND bot process that shares this database (an old copy left running
+    next to the systemd service, say) from sending the same day's quote
+    again -- every instance schedules its own daily job, and nothing else
+    would tell them apart.
+    """
+    with closing(sqlite3.connect(USERS_DB_PATH, timeout=30)) as conn:
+        with conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS daily_quote_log (
+                    day TEXT PRIMARY KEY,
+                    claimed_at TEXT NOT NULL
+                )
+                """
+            )
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO daily_quote_log (day, claimed_at) VALUES (?, ?)",
+                (day, datetime.now(timezone.utc).isoformat()),
+            )
+            claimed = cursor.rowcount == 1
+
+            # Keep the table tiny: only the last few weeks matter.
+            conn.execute(
+                "DELETE FROM daily_quote_log WHERE day < date(?, '-30 day')", (day,)
+            )
+
+    return claimed
+
+
 def _delete_user(user_id: int) -> None:
     with closing(sqlite3.connect(USERS_DB_PATH)) as conn:
         with conn:
@@ -521,8 +580,20 @@ async def _send_html(bot, chat_id: int, text: str) -> None:
 
 
 async def send_daily_quote(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Send the quote of the day to non-premium users."""
+    """Send the quote of the day to non-premium users (once per day)."""
     try:
+        today = datetime.now(timezone.utc).date().isoformat()
+        logger.info("Daily quote job fired (pid %s, day %s).", os.getpid(), today)
+
+        if not await asyncio.to_thread(_claim_daily_quote, today):
+            logger.warning(
+                "Today's quote (%s) was already sent -- skipping this run "
+                "(pid %s). If this shows up every day, another copy of the bot "
+                "is running against the same database.",
+                today, os.getpid(),
+            )
+            return
+
         expired = await asyncio.to_thread(_expire_premium_sync)
 
         if expired:
@@ -650,6 +721,9 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         )
 
     lines.append(f"Max file size: {max_mb:.0f} MB")
+    lines.append(
+        f"Audio quality: {_QUALITY_LABELS[config.quality_for(info['unlimited'])]}"
+    )
     lines.append("")
     lines.append("Use /premium to upgrade.")
 
@@ -820,9 +894,7 @@ async def _check_quota(message: Message, user, username: str) -> bool:
         return False
 
 
-async def _obtain_song(
-    downloader: DownloadYB, status: StatusMessage, unlimited: bool
-) -> SongInfo:
+async def _obtain_song(downloader: DownloadYB, status: StatusMessage) -> SongInfo:
     """Return the song from the cache, or download it if needed."""
     video_id = downloader.video_id
 
@@ -837,11 +909,12 @@ async def _obtain_song(
                 record = row
 
         audio_path = find_audio_file(
-            video_id, legacy_title=record[1] if record else None
+            video_id, downloader.quality, legacy_title=record[1] if record else None
         )
 
-        if audio_path is not None and not _cached_file_is_reusable(
-            audio_path, downloader.max_size_mb, unlimited
+        if audio_path is not None and not await asyncio.to_thread(
+            _cached_file_is_reusable,
+            audio_path, downloader.max_size_mb, downloader.quality,
         ):
             logger.info(
                 "Cache hit for %s rejected for this tier (size/quality mismatch), "
@@ -867,7 +940,9 @@ async def _obtain_song(
         # -- Download (runs in a worker thread so the bot stays responsive) --
         downloader.progress_callback = status.set_download_progress
         audio_path = await asyncio.to_thread(downloader.download)
-        await asyncio.to_thread(_cleanup_other_versions, video_id, audio_path)
+        await asyncio.to_thread(
+            _cleanup_other_versions, video_id, audio_path, downloader.quality
+        )
         data = downloader.songs_data
 
         if record is None:
@@ -887,7 +962,6 @@ async def _run_download(
     context: ContextTypes.DEFAULT_TYPE,
     chat_id: int,
     user_id: int,
-    unlimited: bool,
     max_size_mb: float,
 ) -> None:
     """The actual work for one request. Runs inside a job-queue worker."""
@@ -896,7 +970,7 @@ async def _run_download(
 
     try:
         async with _video_locks[downloader.video_id]:
-            song = await _obtain_song(downloader, status, unlimited)
+            song = await _obtain_song(downloader, status)
 
         thumbnail = await asyncio.to_thread(
             downloader.download_thumbnail, song.thumbnail_url, song.video_id
@@ -930,6 +1004,30 @@ async def _run_download(
 
     except AudioTooLargeError:
         await status.fail(f"📦 This audio is too large for the {max_size_mb:.0f} MB limit.")
+
+    except VideoUnavailableError as error:
+        logger.info("Video unavailable (%s): %s", url, error)
+        await status.fail(
+            "🚫 YouTube doesn't let me download this video (private, removed, "
+            "members-only, age/region-restricted, or a live stream)."
+        )
+
+    except asyncio.CancelledError:
+        # Reached when the job queue's own timeout fires (JOB_TIMEOUT_SECONDS,
+        # 30 min by default): job_queue._worker_loop()'s asyncio.wait_for()
+        # cancels this coroutine instead of raising inside it, and
+        # CancelledError is a BaseException (not Exception), so it would
+        # otherwise skip every "except Exception" clause below -- leaving
+        # the status message stuck on its last progress update forever and
+        # the user with no idea the request died (it just never "arrives").
+        # Tell them, then re-raise so asyncio's cancellation still completes
+        # normally.
+        with suppress(Exception):
+            await status.fail(
+                "⏱️ This took too long and was cancelled. Try a shorter "
+                "video, or ask the bot owner to raise JOB_TIMEOUT_SECONDS."
+            )
+        raise
 
     except UploadError as error:
         logger.error("Telegram rejected the upload of %s: %s", url, error)
@@ -978,7 +1076,11 @@ async def download(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
 
-    downloader = DownloadYB(url, output_dir=SONGS_DIR)
+    downloader = DownloadYB(
+        url,
+        output_dir=SONGS_DIR,
+        cookies_file=get_config().ytdlp_cookies_file,
+    )
 
     try:
         downloader.regexUrl()
@@ -994,7 +1096,9 @@ async def download(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     unlimited, max_size_mb = await asyncio.to_thread(_tier_sync, user.id)
-    downloader.set_size_limit(max_size_mb)
+    downloader.set_size_limit(
+        max_size_mb, quality=get_config().quality_for(unlimited)
+    )
 
     job_queue: JobQueue = context.bot_data["job_queue"]
     status = await StatusMessage.create(message, queued=job_queue.waiting > 0)
@@ -1002,7 +1106,7 @@ async def download(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     async def handler(_payload: str) -> None:
         await _run_download(
             downloader, status, context,
-            update.effective_chat.id, user.id, unlimited, max_size_mb,
+            update.effective_chat.id, user.id, max_size_mb,
         )
 
     async def on_start(_job: JobRecord) -> None:
